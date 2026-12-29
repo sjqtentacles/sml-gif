@@ -426,11 +426,16 @@ struct
       val () = if null frames then raise Gif "need at least one frame" else ()
       val () = if loop < 0 orelse loop > 65535
                then raise Gif "loop out of range" else ()
+      (* len = 4 * width * height, by division: the product overflows a 32-bit
+         int from 23171x23171 up, inside the 65535 limit above. *)
+      fun dataFits len =
+        len mod 4 = 0 andalso (len div 4) mod width = 0
+        andalso (len div 4) div width = height
       val () =
         List.app (fn { image = { width = w, height = h, data } : Image.image, delayCs } =>
           ( if w <> width orelse h <> height
             then raise Gif "frame size mismatch" else ()
-          ; if Word8Vector.length data <> 4 * width * height
+          ; if not (dataFits (Word8Vector.length data))
             then raise Gif "frame data length mismatch" else ()
           ; if delayCs < 0 orelse delayCs > 65535
             then raise Gif "delay out of range" else () )) frames

@@ -21,7 +21,7 @@ animated GIF. A single still frame:*
 
 ## Status
 
-- 57 assertions, green on MLton and Poly/ML.
+- 66 assertions, green on MLton and Poly/ML.
 - Output is byte-identical across both compilers (the committed `.gif`/`.png` are
   reproduced bit-for-bit by either one).
 - Spec-compliant: the demo decodes cleanly in third-party viewers (browsers,
