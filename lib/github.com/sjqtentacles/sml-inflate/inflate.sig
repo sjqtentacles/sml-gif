@@ -21,10 +21,13 @@ sig
   val inflate : Word8Vector.vector -> Word8Vector.vector
 
   (* zlib (RFC 1950): 2-byte header + DEFLATE + Adler-32 trailer.
-     The trailer checksum is verified; a mismatch raises Inflate. *)
+     The trailer checksum is verified; a mismatch raises Inflate, and so do
+     bytes after the trailer. *)
   val zlib : Word8Vector.vector -> Word8Vector.vector
 
   (* gzip (RFC 1952): gzip header + DEFLATE + CRC-32 / ISIZE trailer.
-     The trailer checksum is verified; a mismatch raises Inflate. *)
+     The trailer checksum is verified; a mismatch raises Inflate. The outputs
+     of several members in a row are concatenated. Zero bytes after the last
+     member are ignored; any other trailing byte raises Inflate. *)
   val gunzip : Word8Vector.vector -> Word8Vector.vector
 end

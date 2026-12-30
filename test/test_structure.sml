@@ -91,6 +91,29 @@ struct
       val () = Harness.checkRaises "non-positive dimension raises"
                  (fn () => G.encode { width = 0, height = 3
                                     , frames = [{ image = img, delayCs = 0 }], loop = 0 })
+
+      (* pixel data that does not match the declared size must raise Gif itself,
+         also where 4 * width * height does not fit a 32-bit int *)
+      val () = Harness.section "validation: data length"
+      fun encodeLen (w, h, len) =
+        G.encode { width = w, height = h, loop = 0
+                 , frames = [{ image = { width = w, height = h
+                                       , data = Word8Vector.tabulate (len, fn _ => 0w0) }
+                             , delayCs = 0 }] }
+      fun mismatch (w, h, len) =
+        (ignore (encodeLen (w, h, len)); false)
+        handle G.Gif m => m = "frame data length mismatch" | _ => false
+      val () = Harness.checkBool "23170x23170, no data" (true, mismatch (23170, 23170, 0))
+      val () = Harness.checkBool "23171x23171, no data" (true, mismatch (23171, 23171, 0))
+      val () = Harness.checkBool "32768x32768, no data (product is 2^32)"
+                 (true, mismatch (32768, 32768, 0))
+      val () = Harness.checkBool "65535x65535, no data" (true, mismatch (65535, 65535, 0))
+      val () = Harness.checkBool "one byte short" (true, mismatch (4, 3, 47))
+      val () = Harness.checkBool "one byte long" (true, mismatch (4, 3, 49))
+      val () = Harness.checkBool "one pixel long" (true, mismatch (4, 3, 52))
+      val () = Harness.checkBool "one row long" (true, mismatch (4, 3, 64))
+      val () = Harness.checkBool "exact length accepted"
+                 (true, Word8Vector.length (encodeLen (4, 3, 48)) > 0)
     in
       ()
     end

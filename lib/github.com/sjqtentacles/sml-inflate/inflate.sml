@@ -63,7 +63,8 @@ struct
   (* state: input vector, byte position, current bit buffer, #bits in buffer *)
   type reader = { data : W8V.vector, pos : int ref, bitbuf : int ref, bitcnt : int ref }
 
-  fun newReader data = { data = data, pos = ref 0, bitbuf = ref 0, bitcnt = ref 0 }
+  fun newReader (data, start) =
+    { data = data, pos = ref start, bitbuf = ref 0, bitcnt = ref 0 }
 
   fun nextByte (r : reader) =
     let val p = !(#pos r)
@@ -98,14 +99,20 @@ struct
   fun ensureCap (ob : outbuf) extra =
     let
       val cap = Array.length (!(#arr ob))
+      val () = if extra > Array.maxLen - !(#len ob)
+               then raise Inflate "output too large" else ()
       val need = !(#len ob) + extra
     in
       if need <= cap then ()
       else
         let
-          fun grow c = if c >= need then c else grow (c * 2)
-          val newCap = grow (cap * 2)
-          val a' = Array.array (newCap, 0w0)
+          (* double, but never past maxLen (`c * 2` could overflow int) *)
+          fun grow c =
+            if c >= need then c
+            else if c > Array.maxLen div 2 then Array.maxLen
+            else grow (c * 2)
+          val a' = Array.array (grow cap, 0w0)
+                   handle Size => raise Inflate "output too large"
         in
           Array.copy { src = !(#arr ob), dst = a', di = 0 };
           #arr ob := a'
@@ -170,6 +177,30 @@ struct
       val () = place 0
     in
       { counts = counts, symbols = symbols }
+    end
+
+  (* Unused codes left by a set of code lengths (Kraft sum, as in puff.c):
+     negative if over-subscribed, 0 if complete, positive if incomplete. An
+     empty set counts as complete; decoding any symbol with it fails. *)
+  fun codesLeft ({counts, ...} : huffman) =
+    let
+      fun loop (len, left) =
+        if len > maxBits orelse left < 0 then left
+        else loop (len + 1, left * 2 - Array.sub (counts, len))
+      val total = Array.foldl (op +) 0 counts
+    in
+      if total = 0 then 0 else loop (1, 1)
+    end
+
+  (* An incomplete code is accepted only if it is a single one-bit code, which
+     RFC 1951 allows for distances and zlib also for literals/lengths. *)
+  fun checkCode (h as {counts, ...} : huffman, what) =
+    let
+      val left = codesLeft h
+      val single = Array.sub (counts, 1) = 1 andalso Array.foldl (op +) 0 counts = 1
+    in
+      if left < 0 orelse (left > 0 andalso not single)
+      then raise Inflate ("invalid " ^ what ^ " code lengths") else ()
     end
 
   (* decode one symbol using bit-at-a-time canonical decoding *)
@@ -253,6 +284,8 @@ struct
       val hlit = getBits r 5 + 257
       val hdist = getBits r 5 + 1
       val hclen = getBits r 4 + 4
+      val () = if hlit > 286 orelse hdist > 30
+               then raise Inflate "too many length or distance codes" else ()
       val clOrder = Vector.fromList [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15]
       val clLens = Array.array (19, 0)
       fun readCl i =
@@ -261,9 +294,13 @@ struct
              ; readCl (i + 1) )
       val () = readCl 0
       val clHuff = buildHuffman (Vector.tabulate (19, fn i => Array.sub (clLens, i)))
+      val () = if codesLeft clHuff <> 0
+               then raise Inflate "invalid code-length code lengths" else ()
       (* read hlit+hdist code lengths using the code-length Huffman *)
       val total = hlit + hdist
       val lens = Array.array (total, 0)
+      fun checkRepeat (i, rep) =
+        if rep > total - i then raise Inflate "code length repeat too long" else ()
       fun readLens i =
         if i >= total then ()
         else
@@ -275,20 +312,27 @@ struct
                 val () = if i = 0 then raise Inflate "bad repeat at start" else ()
                 val prev = Array.sub (lens, i - 1)
                 val rep = getBits r 2 + 3
-                fun put (k, j) = if k = 0 orelse i + j >= total then j
-                                 else ( Array.update (lens, i + j, prev); put (k - 1, j + 1) )
-                val filled = put (rep, 0)
-              in readLens (i + filled) end
+                val () = checkRepeat (i, rep)
+                fun put j = if j >= rep then ()
+                            else ( Array.update (lens, i + j, prev); put (j + 1) )
+                val () = put 0
+              in readLens (i + rep) end
             else if sym = 17 then
               let val rep = getBits r 3 + 3
+                  val () = checkRepeat (i, rep)
               in readLens (i + rep) end           (* zeros (already 0) *)
             else (* 18 *)
               let val rep = getBits r 7 + 11
+                  val () = checkRepeat (i, rep)
               in readLens (i + rep) end
           end
       val () = readLens 0
+      val () = if Array.sub (lens, 256) = 0
+               then raise Inflate "missing end-of-block code" else ()
       val litHuff = buildHuffman (Vector.tabulate (hlit, fn i => Array.sub (lens, i)))
       val distHuff = buildHuffman (Vector.tabulate (hdist, fn i => Array.sub (lens, hlit + i)))
+      val () = checkCode (litHuff, "literal/length")
+      val () = checkCode (distHuff, "distance")
     in
       inflateBlockData r ob (litHuff, distHuff)
     end
@@ -311,13 +355,17 @@ struct
       loop ()
     end
 
-  fun inflate data =
+  (* Decode the DEFLATE stream that begins at byte `start`: the output and the
+     offset of the first byte after the stream. *)
+  fun inflateFrom (data, start) =
     let
-      val r = newReader data
+      val r = newReader (data, start)
       val ob = newOut ()
     in
-      inflateInto r ob; outToVector ob
+      inflateInto r ob; (outToVector ob, !(#pos r))
     end
+
+  fun inflate data = #1 (inflateFrom (data, 0))
 
   (* ---------- zlib wrapper (RFC 1950) ---------- *)
   fun zlib data =
@@ -331,10 +379,12 @@ struct
                then raise Inflate "zlib: bad header check" else ()
       val hasDict = (Int.mod (flg div 32, 2) = 1)
       val dataStart = if hasDict then 6 else 2
-      val body = W8V.tabulate (n - dataStart - 4, fn i => W8V.sub (data, dataStart + i))
-      val out = inflate body
+      val () = if n - dataStart < 4 then raise Inflate "zlib: truncated" else ()
+      val (out, trailer) = inflateFrom (data, dataStart)
+      val () = if n - trailer < 4 then raise Inflate "zlib: truncated" else ()
+      val () = if n - trailer > 4 then raise Inflate "zlib: trailing bytes" else ()
       (* trailer: 4-byte big-endian Adler-32 *)
-      fun be i = W32.fromInt (W8.toInt (W8V.sub (data, n - 4 + i)))
+      fun be i = W32.fromInt (W8.toInt (W8V.sub (data, trailer + i)))
       val want = W32.orb (W32.<< (be 0, 0w24),
                   W32.orb (W32.<< (be 1, 0w16),
                    W32.orb (W32.<< (be 2, 0w8), be 3)))
@@ -345,16 +395,21 @@ struct
     end
 
   (* ---------- gzip wrapper (RFC 1952) ---------- *)
-  fun gunzip data =
+  (* Decode the member that begins at byte `start`: its output and the offset
+     of the first byte after its trailer. *)
+  fun gunzipMember (data, start) =
     let
       val n = W8V.length data
-      val () = if n < 18 then raise Inflate "gzip: too short" else ()
-      val () = if W8V.sub (data, 0) <> 0wx1F orelse W8V.sub (data, 1) <> 0wx8B
+      val () = if n - start < 18 then raise Inflate "gzip: too short" else ()
+      fun hdr i = W8V.sub (data, start + i)
+      val () = if hdr 0 <> 0wx1F orelse hdr 1 <> 0wx8B
                then raise Inflate "gzip: bad magic" else ()
-      val () = if W8V.sub (data, 2) <> 0wx08
+      val () = if hdr 2 <> 0wx08
                then raise Inflate "gzip: not DEFLATE" else ()
-      val flg = W8.toInt (W8V.sub (data, 3))
-      val pos = ref 10
+      val flg = W8.toInt (hdr 3)
+      val () = if flg >= 32
+               then raise Inflate "gzip: reserved flag bits set" else ()
+      val pos = ref (start + 10)
       fun skipZeroTerm () =
         if !pos >= n then raise Inflate "gzip: truncated header"
         else if W8V.sub (data, !pos) = 0w0 then pos := !pos + 1
@@ -369,17 +424,45 @@ struct
       val () = if Int.mod (flg div 16, 2) = 1 then skipZeroTerm () else ()  (* FCOMMENT *)
       val () = if Int.mod (flg div 2, 2) = 1 then pos := !pos + 2 else ()   (* FHCRC *)
       val dataStart = !pos
-      val body = W8V.tabulate (n - dataStart - 8, fn i => W8V.sub (data, dataStart + i))
-      val out = inflate body
+      val () = if n - dataStart < 8
+               then raise Inflate "gzip: truncated header" else ()
+      val (out, trailer) = inflateFrom (data, dataStart)
+      val () = if n - trailer < 8 then raise Inflate "gzip: truncated" else ()
       (* trailer: 4-byte little-endian CRC-32, then 4-byte ISIZE *)
-      fun le base i = W32.fromInt (W8.toInt (W8V.sub (data, base + i)))
-      val crcWant = W32.orb (le (n - 8) 0,
-                     W32.orb (W32.<< (le (n - 8) 1, 0w8),
-                      W32.orb (W32.<< (le (n - 8) 2, 0w16), W32.<< (le (n - 8) 3, 0w24))))
+      fun le i = W32.fromInt (W8.toInt (W8V.sub (data, trailer + i)))
+      val crcWant = W32.orb (le 0,
+                     W32.orb (W32.<< (le 1, 0w8),
+                      W32.orb (W32.<< (le 2, 0w16), W32.<< (le 3, 0w24))))
       val () = if crc32 out <> crcWant
                then raise Inflate "gzip: CRC-32 mismatch" else ()
     in
-      out
+      (out, trailer + 8)
+    end
+
+  (* A gzip file is one or more members back to back (RFC 1952 2.2); zero
+     bytes after the last one are padding, anything else is an error. *)
+  fun gunzip data =
+    let
+      val n = W8V.length data
+      fun allZero i = i >= n orelse (W8V.sub (data, i) = 0w0 andalso allZero (i + 1))
+      fun startsMember i =
+        n - i >= 2 andalso W8V.sub (data, i) = 0wx1F
+        andalso W8V.sub (data, i + 1) = 0wx8B
+      fun members (start, outs) =
+        let
+          val (out, next) = gunzipMember (data, start)
+          val outs = out :: outs
+        in
+          if startsMember next then members (next, outs)
+          else if allZero next then List.rev outs
+          else raise Inflate "gzip: trailing bytes"
+        end
+    in
+      case members (0, []) of
+          [out] => out
+        | outs => (W8V.concat outs
+                   handle Size => raise Inflate "output too large"
+                        | Overflow => raise Inflate "output too large")
     end
 end
 
