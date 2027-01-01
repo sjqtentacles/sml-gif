@@ -1,7 +1,8 @@
 (* image.sml
 
    Implementation of the IMAGE signature: RGBA8 raster plus PNM/BMP/TGA/PNG
-   codecs. Decompression for PNG is delegated to the vendored sml-inflate.
+   codecs (see image.sig for what each one reads and writes). Decompression
+   for PNG is delegated to the vendored sml-inflate.
    Pure Basis; deterministic and byte-identical across MLton and Poly/ML. *)
 
 structure Image :> IMAGE =
@@ -15,6 +16,7 @@ struct
   structure W8V = Word8Vector
   structure W8S = Word8VectorSlice
   structure W32 = Word32
+  structure W8A = Word8Array
 
   fun b2i (b : W8.word) = W8.toInt b
   fun i2b (i : int) = W8.fromInt i
@@ -45,6 +47,11 @@ struct
              andalso n div 4 div width = height
     in
       if width < 0 orelse height < 0 then raise Image "negative dimension"
+      (* the same limit as pixelBytes (a zero side counts as 1), so that no
+         encoder can overflow on a record such as 2^30 x 0 with empty data *)
+      else if 4 * IntInf.fromInt (Int.max (width, 1)) * IntInf.fromInt (Int.max (height, 1))
+              > IntInf.fromInt maxSize
+      then raise Image "image too large"
       else if not ok then raise Image "data length does not match width*height*4"
       else ()
     end
@@ -86,6 +93,70 @@ struct
           fn i => case i mod 4 of
                     0 => #r p | 1 => #g p | 2 => #b p | _ => #a p)
     in { width = w, height = h, data = data } end
+
+  (* Validating constructor: the checked way to build the record by hand. *)
+  fun make (w, h, data) =
+    let val img = { width = w, height = h, data = data }
+    in checkDims img; img end
+
+  (* Calls `f` once per pixel in row-major order (y outer, x inner). *)
+  fun tabulate (w, h) (f : int * int -> rgba8) =
+    let
+      val n = pixelBytes "tabulate" (w, h)
+      val arr = W8A.array (n, 0w0)
+      fun row y =
+        if y >= h then ()
+        else
+          let
+            fun col x =
+              if x >= w then ()
+              else
+                let val { r, g, b, a } = f (x, y)
+                    val off = 4 * (y * w + x)
+                in W8A.update (arr, off, r); W8A.update (arr, off + 1, g);
+                   W8A.update (arr, off + 2, b); W8A.update (arr, off + 3, a);
+                   col (x + 1)
+                end
+          in col 0; row (y + 1) end
+      val () = if n = 0 then () else row 0
+    in { width = w, height = h, data = W8A.vector arr } end
+
+  (* All updates through one copy; a later entry for the same pixel wins. *)
+  fun setPixels (img as { width, height, data }) (updates : ((int * int) * rgba8) list) =
+    let
+      val () = checkDims img
+      val arr = W8A.array (W8V.length data, 0w0)
+      val () = W8A.copyVec { src = data, dst = arr, di = 0 }
+      fun put ((xy, { r, g, b, a }) : (int * int) * rgba8) =
+        let val off = pixOffset img xy
+        in W8A.update (arr, off, r); W8A.update (arr, off + 1, g);
+           W8A.update (arr, off + 2, b); W8A.update (arr, off + 3, a)
+        end
+      val () = List.app put updates
+    in { width = width, height = height, data = W8A.vector arr } end
+
+  fun foldPixels f init (img as { width, height, data } : image) =
+    let
+      val () = checkDims img
+      val n = W8V.length data div 4
+      fun go (k, acc) =
+        if k >= n then acc
+        else
+          let val off = 4 * k
+              val p = { r = W8V.sub (data, off), g = W8V.sub (data, off + 1),
+                        b = W8V.sub (data, off + 2), a = W8V.sub (data, off + 3) }
+          in go (k + 1, f ((k mod width, k div width), p, acc)) end
+    in go (0, init) end
+
+  fun mapPixels (f : (int * int) * rgba8 -> rgba8) (img as { width, height, data } : image) =
+    let
+      val () = checkDims img
+      fun at (x, y) =
+        let val off = 4 * (y * width + x)
+        in f ((x, y), { r = W8V.sub (data, off), g = W8V.sub (data, off + 1),
+                        b = W8V.sub (data, off + 2), a = W8V.sub (data, off + 3) })
+        end
+    in tabulate (width, height) at end
 
   (* --- little-endian / big-endian byte helpers --- *)
 
@@ -268,6 +339,10 @@ struct
     val v4Hdr = 108
     val compRgb = 0w0 : W32.word         (* BI_RGB *)
     val compBitfields = 0w3 : W32.word   (* BI_BITFIELDS *)
+    val compRle8 = 0w1 : W32.word        (* BI_RLE8 *)
+    val compRle4 = 0w2 : W32.word        (* BI_RLE4 *)
+    val coreHdr = 12
+    val maxRlePixels = 67108864          (* 2^26 *)
 
     (* Build the 8-bit channel reader for one BI_BITFIELDS mask. An absent
        channel (mask 0) reads as `absent`. *)
@@ -289,32 +364,110 @@ struct
             let val c = W32.andb (W32.>> (p, shift + extra), full)
             in i2b (W32.toInt (W32.div (c * 0w255 + W32.div (full, 0w2), full))) end
         end
+    (* Run-length data (BI_RLE8 / BI_RLE4) into one palette index per pixel,
+       rows in file order (bottom row first). Pixels never written stay 0;
+       runs past the right or top edge are clipped. *)
+    fun unRle (v, start, width, height, nibbles) =
+      let
+        val n = W8V.length v
+        val idx = W8A.array (width * height, 0w0)
+        fun put (x, y, c) =
+          if x < width andalso y < height then W8A.update (idx, y * width + x, c)
+          else ()
+        fun byte p = if p < 0 orelse p >= n then raise Image "bmp: truncated RLE data"
+                     else W8V.sub (v, p)
+        fun hi b = W8.>> (b, 0w4)
+        fun lo b = W8.andb (b, 0wxF)
+        (* x is clamped to the width so that it cannot overflow *)
+        fun adv (x, k) = if x >= width orelse k >= width - x then width else x + k
+        fun go (p, x, y) =
+          if y >= height then ()
+          else
+            let val c = b2i (byte p)
+                val d = byte (p + 1)
+            in
+              if c > 0 then
+                let
+                  fun run i =
+                    if i >= c then ()
+                    else ( put (x + i, y,
+                                if not nibbles then d
+                                else if i mod 2 = 0 then hi d else lo d)
+                         ; run (i + 1) )
+                in (if x < width then run 0 else ()); go (p + 2, adv (x, c), y) end
+              else
+                case b2i d of
+                  0 => go (p + 2, 0, y + 1)
+                | 1 => ()
+                | 2 => let val dx = b2i (byte (p + 2))
+                           val dy = b2i (byte (p + 3))
+                       in go (p + 4, adv (x, dx), y + dy) end
+                | k =>
+                    let
+                      val used = if nibbles then (k + 1) div 2 else k
+                      val _ = byte (p + 1 + used)   (* all literal bytes present *)
+                      fun lit i =
+                        if i >= k then ()
+                        else ( put (x + i, y,
+                                    if not nibbles then byte (p + 2 + i)
+                                    else let val b = byte (p + 2 + i div 2)
+                                         in if i mod 2 = 0 then hi b else lo b end)
+                             ; lit (i + 1) )
+                    in (if x < width then lit 0 else ());
+                       go (p + 2 + used + used mod 2, adv (x, k), y)
+                    end
+            end
+        val () = if width = 0 then () else go (start, 0, 0)
+      in idx end
   in
     fun decodeBmp v =
       let
-        val () = if W8V.length v < fileHdr + infoHdr then raise Image "bmp: too short" else ()
+        val n = W8V.length v
+        val () = if n < fileHdr + coreHdr then raise Image "bmp: too short" else ()
         val () = if u8 (v, 0) <> 0x42 orelse u8 (v, 1) <> 0x4D
                  then raise Image "bmp: bad magic" else ()
+        (* 12 = BITMAPCOREHEADER; 40, 52, 56, 108 and 124 all start with the
+           40-byte BITMAPINFOHEADER layout *)
+        val dib = u32le (v, 14)
+        val core = dib = 0w12
+        val () = if core then ()
+                 else if dib < 0w40 then raise Image "bmp: unsupported header size"
+                 else if n < fileHdr + infoHdr then raise Image "bmp: too short"
+                 else ()
         val dataOff = sizeField "bmp" (u32le (v, 10))
-        val width = sizeField "bmp" (u32le (v, 18))
+        val width = if core then u16le (v, 18) else sizeField "bmp" (u32le (v, 18))
         (* height may be negative (top-down); read as signed 32 *)
-        val rawH = u32le (v, 22)
+        val rawH = if core then W32.fromInt (u16le (v, 20)) else u32le (v, 22)
         val topDown = W32.andb (rawH, 0wx80000000) <> 0w0
         val height = if topDown
                      then sizeField "bmp" (W32.~ rawH)  (* two's complement magnitude *)
                      else sizeField "bmp" rawH
-        val bpp = u16le (v, 28)
-        val comp = u32le (v, 30)
-        val () = if bpp <> 24 andalso bpp <> 32 then raise Image "bmp: only 24/32-bit supported" else ()
-        val () = if comp = compRgb orelse (comp = compBitfields andalso bpp = 32) then ()
-                 else raise Image "bmp: only uncompressed BI_RGB / 32-bit BI_BITFIELDS supported"
-        val bytesPP = bpp div 8
+        val bpp = if core then u16le (v, 24) else u16le (v, 28)
+        val comp = if core then compRgb else u32le (v, 30)
+        val () = if bpp = 1 orelse bpp = 4 orelse bpp = 8 orelse bpp = 16
+                    orelse bpp = 24 orelse bpp = 32 then ()
+                 else raise Image "bmp: unsupported bit depth"
+        val rle = (comp = compRle8 andalso bpp = 8) orelse (comp = compRle4 andalso bpp = 4)
+        val () = if comp = compRgb orelse rle
+                    orelse (comp = compBitfields andalso (bpp = 16 orelse bpp = 32))
+                 then ()
+                 else raise Image "bmp: unsupported compression for this bit depth"
+        val () = if rle andalso topDown
+                 then raise Image "bmp: run-length data cannot be top-down" else ()
         val nbytes = pixelBytes "bmp" (width, height)
-        val rowSize = ((bytesPP * width + 3) div 4) * 4   (* 4-byte aligned *)
+        (* Run-length data need not cover the image, so nothing ties the
+           declared size to the file size: a few bytes could ask for
+           gigabytes. Refuse more than 2^26 pixels. *)
+        val () = if rle andalso nbytes div 4 > maxRlePixels
+                 then raise Image "bmp: run-length image larger than 2^26 pixels" else ()
+        val bytesPP = bpp div 8
+        (* bytes of pixel data in a row, and the row padded to 4 bytes *)
+        val rowBytes = if bpp >= 8 then bytesPP * width
+                       else (width + 8 div bpp - 1) div (8 div bpp)
+        val rowSize = ((rowBytes + 3) div 4) * 4
         (* the last row may lack its padding *)
-        val () = if nbytes > 0
-                    andalso rowSize * (height - 1) + bytesPP * width
-                            > W8V.length v - dataOff
+        val () = if not rle andalso nbytes > 0
+                    andalso rowSize * (height - 1) + rowBytes > n - dataOff
                  then raise Image "bmp: truncated" else ()
         fun srcRow y = if topDown then y else height - 1 - y
         fun offset px =
@@ -326,7 +479,63 @@ struct
           px < nbytes div 4
           andalso (u8 (v, offset px + 3) <> 0 orelse anyAlpha (px + 1))
         val read =
-          if comp = compBitfields then
+          if bpp <= 8 then
+            let
+              (* colour table: BGR triples after a core header, BGRX otherwise *)
+              val () = if dib > W32.fromInt n
+                       then raise Image "bmp: truncated palette" else ()
+              val palOff = fileHdr + W32.toInt dib
+              val entry = if core then 3 else 4
+              val full = case bpp of 1 => 2 | 4 => 16 | _ => 256
+              val used = if core then 0w0 else u32le (v, 46)
+              val declared = if used = 0w0 orelse used > W32.fromInt full then full
+                             else W32.toInt used
+              (* a table cut short by the start of the pixel data *)
+              val npal = if dataOff > palOff andalso (dataOff - palOff) div entry < declared
+                         then (dataOff - palOff) div entry else declared
+              val () = if npal * entry > n - palOff
+                       then raise Image "bmp: truncated palette" else ()
+              val index =
+                if rle then
+                  let val idx = unRle (v, dataOff, width, height, bpp = 4)
+                  in fn px => b2i (W8A.sub (idx, srcRow (px div width) * width + px mod width)) end
+                else
+                  fn px =>
+                    let val x = px mod width
+                        val row = dataOff + srcRow (px div width) * rowSize
+                    in
+                      case bpp of
+                        8 => u8 (v, row + x)
+                      | 4 => let val b = u8 (v, row + x div 2)
+                             in if x mod 2 = 0 then b div 16 else b mod 16 end
+                      | _ => let val b = u8 (v, row + x div 8)
+                             in if W8.andb (i2b b, W8.>> (0wx80, Word.fromInt (x mod 8))) <> 0w0
+                                then 1 else 0 end
+                    end
+            in
+              fn (px, ch) =>
+                if ch = 3 then 0wxFF
+                else
+                  let val i = index px
+                  in if i >= npal then raise Image "bmp: palette index out of range"
+                     else i2b (u8 (v, palOff + i * entry + 2 - ch))
+                  end
+            end
+          else if bpp = 16 then
+            let
+              (* 5-5-5 unless BI_BITFIELDS says otherwise (usually 5-6-5) *)
+              val fields = comp = compBitfields
+              val r = maskReader 0w0 (if fields then u32le (v, 54) else 0wx7C00)
+              val g = maskReader 0w0 (if fields then u32le (v, 58) else 0wx03E0)
+              val b = maskReader 0w0 (if fields then u32le (v, 62) else 0wx001F)
+              val a = maskReader 0wxFF
+                        (if fields andalso dib >= 0w56 then u32le (v, 66) else 0w0)
+            in
+              fn (px, ch) =>
+                let val p = W32.fromInt (u16le (v, offset px))
+                in case ch of 0 => r p | 1 => g p | 2 => b p | _ => a p end
+            end
+          else if comp = compBitfields then
             let
               (* the masks sit at offset 54 whether they follow a 40-byte header
                  or are part of a longer one; alpha exists from 56 bytes on *)
@@ -392,6 +601,41 @@ struct
                          | _ => W8V.sub (data, px * 4 + 3)
                        end)
       in W8V.concat [hdrV, body] end
+
+    (* 24-bit BI_RGB, bottom-up, rows padded to 4 bytes: the variant every
+       reader accepts. Alpha is dropped. *)
+    fun encodeBmp24 (img as { width, height, data }) =
+      let
+        val () = checkDims img
+        val rowBytes = 3 * width
+        val rowSize = ((rowBytes + 3) div 4) * 4
+        val dataOff = fileHdr + infoHdr
+        val () = if IntInf.fromInt rowSize * IntInf.fromInt height
+                    > IntInf.fromInt (maxSize - dataOff)
+                 then raise Image "bmp: image too large" else ()
+        val imageSize = rowSize * height
+        val header =
+          [0wx42, 0wx4D]
+          @ le32 (dataOff + imageSize) @ le16 0 @ le16 0 @ le32 dataOff
+          @ le32 infoHdr @ le32 width @ le32 height
+          @ le16 1 @ le16 24 @ le32w compRgb @ le32 imageSize
+          @ le32 2835 @ le32 2835 @ le32 0 @ le32 0
+        val body = W8A.array (imageSize, 0w0)
+        fun row y =
+          if y >= height then ()
+          else
+            let
+              val dst = (height - 1 - y) * rowSize
+              val src = 4 * y * width
+              fun col x =
+                if x >= width then ()
+                else ( W8A.update (body, dst + 3 * x, W8V.sub (data, src + 4 * x + 2))
+                     ; W8A.update (body, dst + 3 * x + 1, W8V.sub (data, src + 4 * x + 1))
+                     ; W8A.update (body, dst + 3 * x + 2, W8V.sub (data, src + 4 * x))
+                     ; col (x + 1) )
+            in col 0; row (y + 1) end
+        val () = if width = 0 then () else row 0
+      in W8V.concat [W8V.fromList header, W8A.vector body] end
   end
 
   (* ===================== TGA ===================== *)
@@ -470,6 +714,16 @@ struct
         else if pb <= pc then b else c
       end
 
+    (* bit depths the specification allows for each colour type *)
+    fun depthOk (colorType, d) =
+      case colorType of
+        0 => d = 1 orelse d = 2 orelse d = 4 orelse d = 8 orelse d = 16
+      | 3 => d = 1 orelse d = 2 orelse d = 4 orelse d = 8
+      | _ => d = 8 orelse d = 16
+
+    (* Adam7 passes: (first column, first row, column step, row step) *)
+    val adam7 = [(0,0,8,8), (4,0,8,8), (0,4,4,8), (2,0,4,4), (0,2,2,4), (1,0,2,2), (0,1,1,2)]
+
     fun parseChunks v =
       let
         val () = if W8V.length v < 8 then raise Image "png: too short" else ()
@@ -478,7 +732,10 @@ struct
                           else if u8 (v, i) = b2i (List.nth (sig8, i)) then chk (i + 1)
                           else raise Image "png: bad signature"
           in chk 0 end
-        fun loop (pos, ihdr, idats) =
+        (* `seen` is 0 before the first IDAT, 1 inside the run of IDAT chunks
+           and 2 once another chunk has followed it. `trns` keeps the chunk and
+           whether a PLTE came before it. *)
+        fun loop (pos, ihdr, plte, trns, idats, seen) =
           if pos + 8 > W8V.length v then raise Image "png: missing IEND"
           else
             let
@@ -494,28 +751,52 @@ struct
                             (W8S.vector (W8S.slice (v, pos + 4, SOME (len + 4))))
                           <> u32be (v, dataPos + len)
                        then raise Image "png: CRC mismatch" else ()
+              val () = if pos = 8 andalso typ <> "IHDR"
+                       then raise Image "png: IHDR is not the first chunk" else ()
+              fun payload () = W8S.vector (W8S.slice (v, dataPos, SOME len))
+              val after = if seen = 1 then 2 else seen
             in
               case typ of
                 "IHDR" =>
-                  if len = 13 then loop (next, SOME dataPos, idats)
+                  if pos <> 8 then raise Image "png: more than one IHDR"
+                  else if len = 13 then loop (next, SOME dataPos, plte, trns, idats, seen)
                   else raise Image "png: bad IHDR length"
+              | "PLTE" =>
+                  if isSome plte then raise Image "png: more than one PLTE"
+                  else if seen <> 0 then raise Image "png: PLTE after IDAT"
+                  else if len = 0 orelse len mod 3 <> 0 orelse len > 768
+                  then raise Image "png: bad PLTE length"
+                  else loop (next, ihdr, SOME (payload ()), trns, idats, seen)
+              | "tRNS" =>
+                  if isSome trns then raise Image "png: more than one tRNS"
+                  else if seen <> 0 then raise Image "png: tRNS after IDAT"
+                  else loop (next, ihdr, plte, SOME (payload (), isSome plte), idats, seen)
               | "IDAT" =>
-                  loop (next, ihdr,
-                        W8S.vector (W8S.slice (v, dataPos, SOME len)) :: idats)
-              | "IEND" => (ihdr, List.rev idats)
-              | _ => loop (next, ihdr, idats)
+                  if seen = 2 then raise Image "png: IDAT chunks are not consecutive"
+                  else loop (next, ihdr, plte, trns, payload () :: idats, 1)
+              | "IEND" =>
+                  if len <> 0 then raise Image "png: bad IEND length"
+                  else (ihdr, plte, trns, List.rev idats)
+              | _ =>
+                  (* bit 5 of the first type byte clear (an uppercase letter)
+                     marks a chunk no decoder may skip *)
+                  if W8.andb (W8V.sub (v, pos + 4), 0wx20) = 0w0
+                  then raise Image ("png: unknown critical chunk")
+                  else loop (next, ihdr, plte, trns, idats, after)
             end
-        val (ihdrOpt, idats) = loop (8, NONE, [])
+        val (ihdrOpt, plte, trns, idats) = loop (8, NONE, NONE, NONE, [], 0)
         val ihdr = case ihdrOpt of SOME p => p | NONE => raise Image "png: missing IHDR"
         val () = if List.null idats then raise Image "png: missing IDAT" else ()
         val width = sizeField "png" (u32be (v, ihdr))
         val height = sizeField "png" (u32be (v, ihdr + 4))
-        val bitDepth = u8 (v, ihdr + 8)
-        val colorType = u8 (v, ihdr + 9)
+        val () = if u8 (v, ihdr + 10) <> 0 then raise Image "png: unknown compression method" else ()
+        val () = if u8 (v, ihdr + 11) <> 0 then raise Image "png: unknown filter method" else ()
         val interlace = u8 (v, ihdr + 12)
-        val () = if interlace <> 0 then raise Image "png: interlaced images not supported" else ()
-        val () = if bitDepth <> 8 then raise Image "png: only 8-bit depth supported" else ()
-      in (width, height, colorType, W8V.concat idats) end
+        val () = if interlace > 1 then raise Image "png: unknown interlace method" else ()
+      in { width = width, height = height, depth = u8 (v, ihdr + 8),
+           colorType = u8 (v, ihdr + 9), interlaced = interlace = 1,
+           plte = plte, trns = trns, idat = W8V.concat idats }
+      end
 
     fun channelsOf 0 = 1
       | channelsOf 2 = 3
@@ -537,57 +818,153 @@ struct
   in
     fun decodePng v =
       let
-        val (width, height, colorType, idat) = parseChunks v
+        val { width, height, depth, colorType, interlaced, plte, trns, idat } =
+          parseChunks v
         val () = checkNonZero (width, height)
         val nbytes = pixelBytes "png" (width, height)
-        val raw = unzlib idat
         val channels = channelsOf colorType
-        val bpp = channels
-        val stride = width * bpp
-        val () = if W8V.length raw div (stride + 1) < height then raise Image "png: inflated data too short" else ()
-        val out = Array.array (height * stride, 0w0 : W8.word)
-        fun outAt (row, i) = Array.sub (out, row * stride + i)
-        fun loopRow y =
-          if y >= height then ()
-          else
-            let
-              val base = y * (stride + 1)
-              val ft = b2i (W8V.sub (raw, base))
-              fun recon i =
-                if i >= stride then ()
-                else
-                  let
-                    val x = b2i (W8V.sub (raw, base + 1 + i))
-                    val a = if i >= bpp then b2i (outAt (y, i - bpp)) else 0
-                    val b = if y > 0 then b2i (outAt (y - 1, i)) else 0
-                    val c = if y > 0 andalso i >= bpp then b2i (outAt (y - 1, i - bpp)) else 0
-                    val r =
-                      case ft of
-                        0 => x
-                      | 1 => x + a
-                      | 2 => x + b
-                      | 3 => x + (a + b) div 2
-                      | 4 => x + paeth (a, b, c)
-                      | _ => raise Image "png: bad filter type"
-                  in
-                    Array.update (out, y * stride + i, i2b (r mod 256));
-                    recon (i + 1)
-                  end
-            in recon 0; loopRow (y + 1) end
-        val () = loopRow 0
-        fun sample (px, ch) =
-          let val off = px * bpp in
-            case colorType of
-              0 => if ch = 3 then 0wxFF else Array.sub (out, off)
-            | 2 => if ch = 3 then 0wxFF else Array.sub (out, off + ch)
-            | 4 => if ch = 3 then Array.sub (out, off + 1) else Array.sub (out, off)
-            | 6 => Array.sub (out, off + ch)
-            | 3 => raise Image "png: palette images not supported"
-            | _ => raise Image "png: unsupported color type"
-          end
-        val data = W8V.tabulate (nbytes,
-                     fn k => sample (k div 4, k mod 4))
-      in { width = width, height = height, data = data } end
+        val () = if depthOk (colorType, depth) then ()
+                 else raise Image "png: bit depth not allowed for this color type"
+        val bits = channels * depth
+        val bpp = Int.max (1, bits div 8)   (* filter distance in bytes *)
+        (* number of pixels a pass takes from a side of length n *)
+        fun span (n, first, step) = if n <= first then 0 else (n - first + step - 1) div step
+        fun rowBytesInf pw = (IntInf.fromInt pw * IntInf.fromInt bits + 7) div 8
+        val passes =
+          List.filter (fn (pw, ph, _) => pw > 0 andalso ph > 0)
+            (List.map (fn p as (x0, y0, dx, dy) =>
+                         (span (width, x0, dx), span (height, y0, dy), p))
+                      (if interlaced then adam7 else [(0,0,1,1)]))
+        (* filtered size of every pass, known before anything is allocated *)
+        val total =
+          List.foldl (fn ((pw, ph, _), acc) =>
+                        acc + IntInf.fromInt ph * (rowBytesInf pw + 1)) 0 passes
+        val () = if total > IntInf.fromInt maxSize then raise Image "png: image too large" else ()
+        val raw = unzlib idat
+        val () = if IntInf.fromInt (W8V.length raw) < total
+                 then raise Image "png: inflated data too short" else ()
+
+        (* --- palette and transparency --- *)
+        val pal = case (colorType, plte) of
+                    (3, NONE) => raise Image "png: palette image without PLTE"
+                  | (3, SOME p) => p
+                  | _ => W8V.fromList []
+        val npal = W8V.length pal div 3
+        fun be16 (t, i) = b2i (W8V.sub (t, i)) * 256 + b2i (W8V.sub (t, i + 1))
+        val levels = case depth of 1 => 2 | 2 => 4 | 4 => 16 | 8 => 256 | _ => 65536
+        (* tRNS is not allowed with an alpha channel; there it is ignored *)
+        val trns = if colorType = 4 orelse colorType = 6 then NONE else trns
+        val palAlpha =
+          case (colorType, trns) of
+            (3, SOME (t, afterPlte)) =>
+              if not afterPlte then raise Image "png: tRNS before PLTE"
+              else if W8V.length t > 256 then raise Image "png: bad tRNS length"
+              else t
+          | _ => W8V.fromList []
+        val grayKey =
+          case (colorType, trns) of
+            (0, SOME (t, _)) =>
+              if W8V.length t <> 2 then raise Image "png: bad tRNS length"
+              else be16 (t, 0) mod levels
+          | _ => ~1
+        val (keyR, keyG, keyB) =
+          case (colorType, trns) of
+            (2, SOME (t, _)) =>
+              if W8V.length t <> 6 then raise Image "png: bad tRNS length"
+              else (be16 (t, 0) mod levels, be16 (t, 2) mod levels, be16 (t, 4) mod levels)
+          | _ => (~1, ~1, ~1)
+
+        (* --- samples --- *)
+        val out = W8A.array (nbytes, 0w0)
+        (* k-th sample of an unfiltered row at its full depth *)
+        val samp : W8A.array * int -> int =
+          case depth of
+            8 => (fn (row, k) => b2i (W8A.sub (row, k)))
+          | 16 => (fn (row, k) => b2i (W8A.sub (row, 2 * k)) * 256
+                                  + b2i (W8A.sub (row, 2 * k + 1)))
+          | _ =>
+              let val mask = i2b (levels - 1)
+              in fn (row, k) =>
+                   let val bit = k * depth
+                       val shift = Word.fromInt (8 - depth - bit mod 8)
+                   in b2i (W8.andb (W8.>> (W8A.sub (row, bit div 8), shift), mask)) end
+              end
+        (* to 8 bits: the high byte of 16, or 1/2/4 bits stretched to 0..255 *)
+        val scale = if depth < 8 then 255 div (levels - 1) else 1
+        fun to8 s = i2b (if depth = 16 then s div 256 else s * scale)
+        fun put (off, r, g, b, a) =
+          ( W8A.update (out, off, r); W8A.update (out, off + 1, g)
+          ; W8A.update (out, off + 2, b); W8A.update (out, off + 3, a) )
+        (* write pixel i of an unfiltered row to byte offset `off` of the output *)
+        val emit : W8A.array * int * int -> unit =
+          case colorType of
+            0 => (fn (row, i, off) =>
+                    let val s = samp (row, i)
+                        val g = to8 s
+                    in put (off, g, g, g, if s = grayKey then 0w0 else 0wxFF) end)
+          | 2 => (fn (row, i, off) =>
+                    let val r = samp (row, 3 * i)
+                        val g = samp (row, 3 * i + 1)
+                        val b = samp (row, 3 * i + 2)
+                    in put (off, to8 r, to8 g, to8 b,
+                            if r = keyR andalso g = keyG andalso b = keyB
+                            then 0w0 else 0wxFF)
+                    end)
+          | 3 => (fn (row, i, off) =>
+                    let val s = samp (row, i)
+                    in if s >= npal then raise Image "png: palette index out of range"
+                       else put (off, W8V.sub (pal, 3 * s), W8V.sub (pal, 3 * s + 1),
+                                 W8V.sub (pal, 3 * s + 2),
+                                 if s < W8V.length palAlpha then W8V.sub (palAlpha, s)
+                                 else 0wxFF)
+                    end)
+          | 4 => (fn (row, i, off) =>
+                    let val g = to8 (samp (row, 2 * i))
+                    in put (off, g, g, g, to8 (samp (row, 2 * i + 1))) end)
+          | _ => (fn (row, i, off) =>
+                    put (off, to8 (samp (row, 4 * i)), to8 (samp (row, 4 * i + 1)),
+                         to8 (samp (row, 4 * i + 2)), to8 (samp (row, 4 * i + 3))))
+
+        (* Unfilter one pass starting at `base` in the inflated data and
+           scatter its pixels; returns the position after the pass. Filters
+           restart at every pass: its first row has no row above. *)
+        fun doPass ((pw, ph, (x0, y0, dx, dy)), base) =
+          let
+            val rb = IntInf.toInt (rowBytesInf pw)
+            fun rows (j, pos, prev, cur) =
+              if j >= ph then pos
+              else
+                let
+                  val ft = b2i (W8V.sub (raw, pos))
+                  val () = if ft > 4 then raise Image "png: bad filter type" else ()
+                  fun recon i =
+                    if i >= rb then ()
+                    else
+                      let
+                        val x = b2i (W8V.sub (raw, pos + 1 + i))
+                        val a = if i >= bpp then b2i (W8A.sub (cur, i - bpp)) else 0
+                        val b = b2i (W8A.sub (prev, i))
+                        val c = if i >= bpp then b2i (W8A.sub (prev, i - bpp)) else 0
+                        val r =
+                          case ft of
+                            0 => x
+                          | 1 => x + a
+                          | 2 => x + b
+                          | 3 => x + (a + b) div 2
+                          | _ => x + paeth (a, b, c)
+                      in
+                        W8A.update (cur, i, i2b (r mod 256));
+                        recon (i + 1)
+                      end
+                  val () = recon 0
+                  val rowOff = 4 * ((y0 + j * dy) * width + x0)
+                  fun pixels i =
+                    if i >= pw then ()
+                    else (emit (cur, i, rowOff + 4 * i * dx); pixels (i + 1))
+                in pixels 0; rows (j + 1, pos + rb + 1, cur, prev) end
+          in rows (0, base, W8A.array (rb, 0w0), W8A.array (rb, 0w0)) end
+        val _ = List.foldl doPass 0 passes
+      in { width = width, height = height, data = W8A.vector out } end
 
     fun encodePng (img as { width, height, data }) =
       let
@@ -608,18 +985,18 @@ struct
             val n = W8V.length raw
             fun chunks (pos, acc) =
               if n = 0 then
-                List.rev ([i2b 1, i2b 0, i2b 0, i2b 0xFF, i2b 0xFF] :: acc)
+                List.rev (W8V.fromList [i2b 1, i2b 0, i2b 0, i2b 0xFF, i2b 0xFF] :: acc)
               else if pos >= n then List.rev acc
               else
                 let
                   val len = Int.min (65535, n - pos)
                   val final = pos + len >= n
                   val bfinal = if final then 1 else 0
-                  val block =
-                    [i2b bfinal] @ le16 len @ le16 (65535 - len)
-                    @ List.tabulate (len, fn i => W8V.sub (raw, pos + i))
-                in chunks (pos + len, block :: acc) end
-          in W8V.fromList (List.concat (chunks (0, []))) end
+                  val head = W8V.fromList ([i2b bfinal] @ le16 len @ le16 (65535 - len))
+                  (* the payload is copied as one slice, not byte by byte *)
+                  val body = W8S.vector (W8S.slice (raw, pos, SOME len))
+                in chunks (pos + len, body :: head :: acc) end
+          in W8V.concat (chunks (0, [])) end
         val deflate = storedBlocks ()
         val adler = Inflate.adler32 raw
         val zstream = W8V.concat [W8V.fromList zhdr, deflate, W8V.fromList (be32w adler)]
